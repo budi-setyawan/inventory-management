@@ -1,53 +1,66 @@
-import unittest
+from decimal import Decimal
 
-from inventory_management import InventoryError, InventoryService, MaterialLot, MaterialUnit
+import pytest
 
-
-class InventoryManagementTests(unittest.TestCase):
- def test_receive_reserve_issue_transfer_and_adjustment(self) -> None:
-    service = InventoryService()
-    service.receive("MAT-01", "RECEIVING", "10", reference="PO-1")
-    service.reserve("MAT-01", "RECEIVING", 3)
-    service.issue("MAT-01", "RECEIVING", 3, consume_reservation=True)
-    service.transfer("MAT-01", "RECEIVING", "PRODUCTION", 2)
-    service.adjust("MAT-01", "PRODUCTION", 1)
-
-    balances = {balance.location_id: balance for balance in service.inventories.all()}
-    self.assertEqual(balances["RECEIVING"].on_hand, 5)
-    self.assertEqual(balances["RECEIVING"].reserved, 0)
-    self.assertEqual(balances["PRODUCTION"].on_hand, 3)
-    self.assertEqual(len(service.transactions.all()), 5)
+from inventory_management import InventoryError, InventoryService, TrackingMode, TransactionType, create_session_factory
 
 
- def test_inventory_cannot_be_negative_or_reserved_beyond_availability(self) -> None:
-    service = InventoryService()
-    service.receive("MAT-01", "A-01", 2)
-    with self.assertRaises(InventoryError):
-        service.issue("MAT-01", "A-01", 3)
-
-    with self.assertRaises(InventoryError):
-        service.reserve("MAT-01", "A-01", 3)
+@pytest.fixture
+def ims() -> InventoryService:
+    return InventoryService(create_session_factory('sqlite:///:memory:'))
 
 
- def test_material_unit_cannot_be_consumed_twice(self) -> None:
-    unit = MaterialUnit(MaterialLot("MAT-01", "LOT-01").id, "SERIAL-01")
-    unit.consume()
-    with self.assertRaises(InventoryError):
-        unit.consume()
+@pytest.fixture
+def stock_context(ims: InventoryService):
+    category = ims.create_category('FIBER', 'Fiber')
+    material = ims.create_material('FIB-01', 'Optical fiber', 'kg', category_id=category.id)
+    lot = ims.create_lot(material.id, 'LOT-001')
+    warehouse = ims.create_warehouse('MAIN', 'Main warehouse')
+    receiving = ims.create_location(warehouse.id, 'RECV', 'Receiving')
+    production = ims.create_location(warehouse.id, 'PROD', 'Production')
+    return material, lot, receiving, production
 
- def test_transaction_can_be_cancelled_once(self) -> None:
-    service = InventoryService()
-    received = service.receive("MAT-01", "A-01", 2)
-    service.cancel(received.id)
-    balance = service.inventories.all()[0]
-    self.assertEqual(balance.on_hand, 0)
-    with self.assertRaises(InventoryError):
-        service.cancel(received.id)
 
- def test_produced_stock_can_be_consumed(self) -> None:
-    service = InventoryService()
-    produced = service.produce("FG-01", "FINISHED", 2)
-    consumed = service.consume("FG-01", "FINISHED", 1)
-    self.assertEqual(produced.transaction_type.value, "produce")
-    self.assertEqual(consumed.transaction_type.value, "consume")
-    self.assertEqual(service.inventories.all()[0].on_hand, 1)
+def test_receive_issue_transfer_reserve_and_transaction_audit(ims, stock_context):
+    material, lot, receiving, production = stock_context
+    ims.receive(material.id, receiving.id, '10.5', lot_id=lot.id, reference='PO-001')
+    ims.reserve(material.id, receiving.id, '2.5', lot_id=lot.id, reference='WO-001')
+    ims.issue(material.id, receiving.id, '2.5', lot_id=lot.id, consume_reservation=True)
+    transfer = ims.transfer(material.id, receiving.id, production.id, '4', lot_id=lot.id)
+    assert transfer.transaction_type is TransactionType.TRANSFER
+    balances = {item.location_id: item for item in ims.list_inventory()}
+    assert balances[receiving.id].on_hand == Decimal('4.0000')
+    assert balances[production.id].on_hand == Decimal('4.0000')
+    assert balances[receiving.id].reserved == Decimal('0.0000')
+    assert len(ims.list_transactions()) == 4
+
+
+def test_inventory_cannot_be_negative_or_over_reserved(ims, stock_context):
+    material, lot, receiving, _ = stock_context
+    ims.receive(material.id, receiving.id, 1, lot_id=lot.id)
+    with pytest.raises(InventoryError, match='insufficient'):
+        ims.issue(material.id, receiving.id, 2, lot_id=lot.id)
+    with pytest.raises(InventoryError, match='insufficient'):
+        ims.reserve(material.id, receiving.id, 2, lot_id=lot.id)
+
+
+def test_unit_is_bound_to_lot_and_cannot_be_consumed_twice(ims):
+    material = ims.create_material('REEL-01', 'Cable reel', 'ea', tracking_mode=TrackingMode.UNIT)
+    lot = ims.create_lot(material.id, 'REEL-LOT')
+    warehouse = ims.create_warehouse('MAIN', 'Main')
+    location = ims.create_location(warehouse.id, 'STAGE', 'Staging')
+    ims.receive(material.id, location.id, 2, lot_id=lot.id, unit_serial_numbers=['REEL-0001', 'REEL-0002'])
+    consumed = ims.consume(material.id, location.id, 1, lot_id=lot.id, unit_serial_numbers=['REEL-0001'])
+    assert consumed.transaction_type is TransactionType.CONSUME
+    with pytest.raises(InventoryError, match='already consumed'):
+        ims.consume(material.id, location.id, 1, lot_id=lot.id, unit_serial_numbers=['REEL-0001'])
+
+
+def test_produced_units_are_returned_to_inventory(ims):
+    material = ims.create_material('FG-01', 'Finished cable', 'ea', tracking_mode=TrackingMode.UNIT)
+    lot = ims.create_lot(material.id, 'FG-LOT')
+    warehouse = ims.create_warehouse('FIN', 'Finished goods')
+    location = ims.create_location(warehouse.id, 'FG-A', 'Finished goods A')
+    transaction = ims.produce(material.id, location.id, 2, lot_id=lot.id, unit_serial_numbers=['FG-001', 'FG-002'])
+    assert transaction.transaction_type is TransactionType.PRODUCE
+    assert ims.list_inventory()[0].on_hand == Decimal('2.0000')

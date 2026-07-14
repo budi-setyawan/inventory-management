@@ -1,165 +1,41 @@
-"""A small, dependency-free inventory management domain.
+"""Persistent Inventory Management System domain and application services.
 
-The context modules re-export these types so the project can later replace this
-in-memory implementation with SQLAlchemy without changing business behaviour.
+The model is deliberately material-generic: a material definition can describe
+fiber, yarn, reels, cable cores, finished goods, or future material types.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Dict, Iterable, Optional
+from typing import Iterator, Sequence
 from uuid import uuid4
+
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum as SqlEnum, ForeignKey, Numeric, String, Text, UniqueConstraint, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 
 class InventoryError(ValueError):
-    """Raised when an operation would violate an inventory business rule."""
+    """Raised when a request violates an IMS business rule."""
+
+
+def quantity(value: object) -> Decimal:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise InventoryError("quantity must be numeric") from exc
+    if result <= 0:
+        raise InventoryError("quantity must be positive")
+    return result
 
 
 def _id() -> str:
     return str(uuid4())
 
 
-def quantity(value: object) -> Decimal:
-    """Convert a numeric input to a non-lossy decimal quantity."""
-    try:
-        return Decimal(str(value))
-    except Exception as exc:
-        raise InventoryError("quantity must be numeric") from exc
-
-
-@dataclass
-class MaterialCategory:
-    name: str
-    code: str = ""
-    id: str = field(default_factory=_id)
-    active: bool = True
-
-    def __post_init__(self) -> None:
-        self.name = self.name.strip()
-        self.code = (self.code or self.name).strip().upper()
-        if not self.name or not self.code:
-            raise InventoryError("category name and code are required")
-
-
-@dataclass
-class MaterialDefinition:
-    code: str
-    name: str
-    unit: str
-    category_id: Optional[str] = None
-    id: str = field(default_factory=_id)
-    active: bool = True
-
-    def __post_init__(self) -> None:
-        self.code, self.name, self.unit = self.code.strip().upper(), self.name.strip(), self.unit.strip()
-        if not all((self.code, self.name, self.unit)):
-            raise InventoryError("material code, name, and unit are required")
-
-
-@dataclass
-class MaterialLot:
-    material_id: str
-    lot_number: str
-    expiry_date: Optional[date] = None
-    id: str = field(default_factory=_id)
-    active: bool = True
-
-    def __post_init__(self) -> None:
-        self.lot_number = self.lot_number.strip()
-        if not self.material_id or not self.lot_number:
-            raise InventoryError("material id and lot number are required")
-
-    @property
-    def expired(self) -> bool:
-        return self.expiry_date is not None and self.expiry_date < date.today()
-
-
-@dataclass
-class MaterialUnit:
-    lot_id: str
-    serial_number: str
-    id: str = field(default_factory=_id)
-    consumed: bool = False
-
-    def __post_init__(self) -> None:
-        self.serial_number = self.serial_number.strip()
-        if not self.lot_id or not self.serial_number:
-            raise InventoryError("lot id and serial number are required")
-
-    def consume(self) -> None:
-        if self.consumed:
-            raise InventoryError("material unit has already been consumed")
-        self.consumed = True
-
-
-@dataclass
-class Warehouse:
-    code: str
-    name: str
-    id: str = field(default_factory=_id)
-    active: bool = True
-
-    def __post_init__(self) -> None:
-        self.code, self.name = self.code.strip().upper(), self.name.strip()
-        if not self.code or not self.name:
-            raise InventoryError("warehouse code and name are required")
-
-
-@dataclass
-class WarehouseLocation:
-    warehouse_id: str
-    code: str
-    name: str = ""
-    id: str = field(default_factory=_id)
-    active: bool = True
-
-    def __post_init__(self) -> None:
-        self.code = self.code.strip().upper()
-        if not self.warehouse_id or not self.code:
-            raise InventoryError("warehouse id and location code are required")
-
-
-@dataclass
-class Inventory:
-    material_id: str
-    location_id: str
-    lot_id: Optional[str] = None
-    on_hand: Decimal = field(default_factory=lambda: Decimal("0"))
-    reserved: Decimal = field(default_factory=lambda: Decimal("0"))
-    id: str = field(default_factory=_id)
-
-    def __post_init__(self) -> None:
-        self.on_hand, self.reserved = quantity(self.on_hand), quantity(self.reserved)
-        if not self.material_id or not self.location_id or self.on_hand < 0 or self.reserved < 0 or self.reserved > self.on_hand:
-            raise InventoryError("invalid inventory balance")
-
-    @property
-    def available(self) -> Decimal:
-        return self.on_hand - self.reserved
-
-    def receive(self, amount: object) -> None:
-        amount = quantity(amount)
-        if amount <= 0: raise InventoryError("quantity must be positive")
-        self.on_hand += amount
-
-    def reserve(self, amount: object) -> None:
-        amount = quantity(amount)
-        if amount <= 0 or amount > self.available: raise InventoryError("insufficient available inventory")
-        self.reserved += amount
-
-    def release(self, amount: object) -> None:
-        amount = quantity(amount)
-        if amount <= 0 or amount > self.reserved: raise InventoryError("invalid reservation release")
-        self.reserved -= amount
-
-    def remove(self, amount: object, *, use_reservation: bool = False) -> None:
-        amount = quantity(amount)
-        limit = self.reserved if use_reservation else self.available
-        if amount <= 0 or amount > limit: raise InventoryError("insufficient inventory")
-        self.on_hand -= amount
-        if use_reservation: self.reserved -= amount
+class Base(DeclarativeBase):
+    pass
 
 
 class TransactionType(str, Enum):
@@ -170,112 +46,278 @@ class TransactionType(str, Enum):
     RELEASE = "release"
     CONSUME = "consume"
     PRODUCE = "produce"
-    ADJUST = "adjust"
-    CANCEL = "cancel"
 
 
-@dataclass
-class InventoryTransaction:
-    transaction_type: TransactionType | str
-    material_id: str
-    quantity: Decimal
-    source_location_id: Optional[str] = None
-    destination_location_id: Optional[str] = None
-    lot_id: Optional[str] = None
-    reference: Optional[str] = None
-    id: str = field(default_factory=_id)
-    occurred_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    cancelled: bool = False
-
-    def __post_init__(self) -> None:
-        self.transaction_type = TransactionType(self.transaction_type)
-        self.quantity = quantity(self.quantity)
-        if not self.material_id or self.quantity == 0:
-            raise InventoryError("transaction requires material and a non-zero quantity")
+class TrackingMode(str, Enum):
+    NONE = "none"
+    LOT = "lot"
+    UNIT = "unit"
 
 
-class InMemoryRepository:
-    """Simple repository suitable for the dev application and unit tests."""
-    def __init__(self) -> None: self._items: Dict[str, object] = {}
-    def add(self, item: object) -> object:
-        item_id = getattr(item, "id", None)
-        if not item_id: raise InventoryError("repository item must have an id")
-        self._items[item_id] = item
-        return item
-    save = add
-    def get(self, item_id: str) -> object:
-        try: return self._items[item_id]
-        except KeyError as exc: raise InventoryError(f"item not found: {item_id}") from exc
-    def all(self) -> list[object]: return list(self._items.values())
-    def delete(self, item_id: str) -> None: self._items.pop(item_id, None)
+class MaterialCategory(Base):
+    __tablename__ = "material_categories"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    materials: Mapped[list["MaterialDefinition"]] = relationship(back_populates="category")
+
+
+class MaterialDefinition(Base):
+    __tablename__ = "material_definitions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    code: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    unit_of_measure: Mapped[str] = mapped_column(String(20))
+    tracking_mode: Mapped[TrackingMode] = mapped_column(SqlEnum(TrackingMode), default=TrackingMode.LOT)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    category_id: Mapped[str | None] = mapped_column(ForeignKey("material_categories.id"))
+    category: Mapped[MaterialCategory | None] = relationship(back_populates="materials")
+    lots: Mapped[list["MaterialLot"]] = relationship(back_populates="material")
+
+
+class MaterialLot(Base):
+    __tablename__ = "material_lots"
+    __table_args__ = (UniqueConstraint("material_id", "lot_number", name="uq_lot_material_number"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    material_id: Mapped[str] = mapped_column(ForeignKey("material_definitions.id"), index=True)
+    lot_number: Mapped[str] = mapped_column(String(80))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    material: Mapped[MaterialDefinition] = relationship(back_populates="lots")
+    units: Mapped[list["MaterialUnit"]] = relationship(back_populates="lot")
+
+
+class Warehouse(Base):
+    __tablename__ = "warehouses"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    code: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    locations: Mapped[list["WarehouseLocation"]] = relationship(back_populates="warehouse")
+
+
+class WarehouseLocation(Base):
+    __tablename__ = "warehouse_locations"
+    __table_args__ = (UniqueConstraint("warehouse_id", "code", name="uq_location_warehouse_code"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    warehouse_id: Mapped[str] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    code: Mapped[str] = mapped_column(String(40))
+    name: Mapped[str] = mapped_column(String(160))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    warehouse: Mapped[Warehouse] = relationship(back_populates="locations")
+
+
+class MaterialUnit(Base):
+    """A serialised, one-quantity physical unit; it always belongs to one lot."""
+    __tablename__ = "material_units"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    lot_id: Mapped[str] = mapped_column(ForeignKey("material_lots.id"), index=True)
+    serial_number: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    location_id: Mapped[str | None] = mapped_column(ForeignKey("warehouse_locations.id"))
+    consumed: Mapped[bool] = mapped_column(Boolean, default=False)
+    lot: Mapped[MaterialLot] = relationship(back_populates="units")
+
+
+class Inventory(Base):
+    __tablename__ = "inventories"
+    __table_args__ = (
+        UniqueConstraint("material_id", "location_id", "lot_id", name="uq_inventory_balance"),
+        CheckConstraint("on_hand >= 0", name="ck_inventory_non_negative"),
+        CheckConstraint("reserved >= 0 AND reserved <= on_hand", name="ck_inventory_reservation"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    material_id: Mapped[str] = mapped_column(ForeignKey("material_definitions.id"), index=True)
+    location_id: Mapped[str] = mapped_column(ForeignKey("warehouse_locations.id"), index=True)
+    lot_id: Mapped[str | None] = mapped_column(ForeignKey("material_lots.id"), nullable=True, index=True)
+    on_hand: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=Decimal("0"))
+    reserved: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=Decimal("0"))
+
+    @property
+    def available(self) -> Decimal:
+        return self.on_hand - self.reserved
+
+
+class InventoryTransaction(Base):
+    __tablename__ = "inventory_transactions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    transaction_type: Mapped[TransactionType] = mapped_column(SqlEnum(TransactionType), index=True)
+    material_id: Mapped[str] = mapped_column(ForeignKey("material_definitions.id"), index=True)
+    lot_id: Mapped[str | None] = mapped_column(ForeignKey("material_lots.id"), index=True)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    source_location_id: Mapped[str | None] = mapped_column(ForeignKey("warehouse_locations.id"))
+    destination_location_id: Mapped[str | None] = mapped_column(ForeignKey("warehouse_locations.id"))
+    reference: Mapped[str | None] = mapped_column(String(100), index=True)
+    note: Mapped[str | None] = mapped_column(Text)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+def create_session_factory(database_url: str = "sqlite:///inventory.db") -> sessionmaker[Session]:
+    kwargs = {"connect_args": {"check_same_thread": False}} if database_url.startswith("sqlite") else {}
+    engine = create_engine(database_url, future=True, **kwargs)
+    Base.metadata.create_all(engine)
+    return sessionmaker(engine, expire_on_commit=False)
 
 
 class InventoryService:
-    def __init__(self, inventory_repository: Optional[InMemoryRepository] = None,
-                 transaction_repository: Optional[InMemoryRepository] = None) -> None:
-        self.inventories = inventory_repository or InMemoryRepository()
-        self.transactions = transaction_repository or InMemoryRepository()
+    """Transactional use cases. Each mutating operation writes one transaction."""
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self.session_factory = session_factory
 
-    def _balance(self, material_id: str, location_id: str, lot_id: Optional[str] = None) -> Inventory:
-        for item in self.inventories.all():
-            if (item.material_id, item.location_id, item.lot_id) == (material_id, location_id, lot_id): return item
-        return self.inventories.add(Inventory(material_id, location_id, lot_id))
+    @contextmanager
+    def _session(self) -> Iterator[Session]:
+        with self.session_factory.begin() as session:
+            yield session
 
-    def _record(self, kind: TransactionType, material_id: str, amount: object, source: str | None = None,
-                destination: str | None = None, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        tx = InventoryTransaction(kind, material_id, quantity(amount), source, destination, lot_id, reference)
-        return self.transactions.add(tx)
+    @staticmethod
+    def _clean(value: str, field: str) -> str:
+        cleaned = value.strip()
+        if not cleaned: raise InventoryError(f"{field} is required")
+        return cleaned
 
-    def receive(self, material_id: str, location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        self._balance(material_id, location_id, lot_id).receive(amount)
-        return self._record(TransactionType.RECEIVE, material_id, amount, destination=location_id, lot_id=lot_id, reference=reference)
-    def produce(self, material_id: str, location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        """Add finished goods created by production to stock."""
-        self._balance(material_id, location_id, lot_id).receive(amount)
-        return self._record(TransactionType.PRODUCE, material_id, amount, destination=location_id, lot_id=lot_id, reference=reference)
+    def create_category(self, code: str, name: str) -> MaterialCategory:
+        with self._session() as s:
+            return self._add(s, MaterialCategory(code=self._clean(code, "category code").upper(), name=self._clean(name, "category name")))
 
-    def issue(self, material_id: str, location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None, *, consume_reservation: bool = False) -> InventoryTransaction:
-        self._balance(material_id, location_id, lot_id).remove(amount, use_reservation=consume_reservation)
-        return self._record(TransactionType.ISSUE, material_id, amount, source=location_id, lot_id=lot_id, reference=reference)
-    def consume(self, *args: object, **kwargs: object) -> InventoryTransaction:
-        tx = self.issue(*args, **kwargs); tx.transaction_type = TransactionType.CONSUME; return tx
-    def reserve(self, material_id: str, location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        self._balance(material_id, location_id, lot_id).reserve(amount)
-        return self._record(TransactionType.RESERVE, material_id, amount, source=location_id, lot_id=lot_id, reference=reference)
-    def release(self, material_id: str, location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        self._balance(material_id, location_id, lot_id).release(amount)
-        return self._record(TransactionType.RELEASE, material_id, amount, source=location_id, lot_id=lot_id, reference=reference)
-    def transfer(self, material_id: str, source_location_id: str, destination_location_id: str, amount: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        if source_location_id == destination_location_id: raise InventoryError("transfer locations must differ")
-        self._balance(material_id, source_location_id, lot_id).remove(amount)
-        self._balance(material_id, destination_location_id, lot_id).receive(amount)
-        return self._record(TransactionType.TRANSFER, material_id, amount, source_location_id, destination_location_id, lot_id, reference)
-    def adjust(self, material_id: str, location_id: str, delta: object, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
-        delta = quantity(delta); balance = self._balance(material_id, location_id, lot_id)
-        if delta > 0: balance.receive(delta)
-        elif delta < 0: balance.remove(-delta)
-        else: raise InventoryError("adjustment cannot be zero")
-        return self._record(TransactionType.ADJUST, material_id, delta, destination=location_id, lot_id=lot_id, reference=reference)
+    def create_material(self, code: str, name: str, unit_of_measure: str, *, category_id: str | None = None, tracking_mode: TrackingMode | str = TrackingMode.LOT) -> MaterialDefinition:
+        with self._session() as s:
+            if category_id: self._get(s, MaterialCategory, category_id)
+            return self._add(s, MaterialDefinition(code=self._clean(code, "material code").upper(), name=self._clean(name, "material name"), unit_of_measure=self._clean(unit_of_measure, "unit"), category_id=category_id, tracking_mode=TrackingMode(tracking_mode)))
 
-    def cancel(self, transaction_id: str, reference: str | None = None) -> InventoryTransaction:
-        """Reverse a transaction when its resulting balance can be safely undone."""
-        tx = self.transactions.get(transaction_id)
-        if tx.cancelled: raise InventoryError("transaction has already been cancelled")
-        amount, lot_id = tx.quantity, tx.lot_id
-        if tx.transaction_type in (TransactionType.RECEIVE, TransactionType.PRODUCE):
-            self._balance(tx.material_id, tx.destination_location_id, lot_id).remove(amount)
-        elif tx.transaction_type in (TransactionType.ISSUE, TransactionType.CONSUME):
-            self._balance(tx.material_id, tx.source_location_id, lot_id).receive(amount)
-        elif tx.transaction_type == TransactionType.TRANSFER:
-            self._balance(tx.material_id, tx.destination_location_id, lot_id).remove(amount)
-            self._balance(tx.material_id, tx.source_location_id, lot_id).receive(amount)
-        elif tx.transaction_type == TransactionType.RESERVE:
-            self._balance(tx.material_id, tx.source_location_id, lot_id).release(amount)
-        elif tx.transaction_type == TransactionType.RELEASE:
-            self._balance(tx.material_id, tx.source_location_id, lot_id).reserve(amount)
-        elif tx.transaction_type == TransactionType.ADJUST:
-            self.adjust(tx.material_id, tx.destination_location_id, -amount, lot_id, reference)
-        else: raise InventoryError("transaction cannot be cancelled")
-        tx.cancelled = True
-        return self._record(TransactionType.CANCEL, tx.material_id, amount, tx.source_location_id,
-                            tx.destination_location_id, lot_id, reference or tx.reference)
+    def create_lot(self, material_id: str, lot_number: str, *, expires_at: datetime | None = None) -> MaterialLot:
+        with self._session() as s:
+            material = self._get(s, MaterialDefinition, material_id)
+            if material.tracking_mode == TrackingMode.NONE: raise InventoryError("untracked material cannot have lots")
+            return self._add(s, MaterialLot(material_id=material_id, lot_number=self._clean(lot_number, "lot number"), expires_at=expires_at))
+
+    def create_warehouse(self, code: str, name: str) -> Warehouse:
+        with self._session() as s:
+            return self._add(s, Warehouse(code=self._clean(code, "warehouse code").upper(), name=self._clean(name, "warehouse name")))
+
+    def create_location(self, warehouse_id: str, code: str, name: str) -> WarehouseLocation:
+        with self._session() as s:
+            self._get(s, Warehouse, warehouse_id)
+            return self._add(s, WarehouseLocation(warehouse_id=warehouse_id, code=self._clean(code, "location code").upper(), name=self._clean(name, "location name")))
+
+    def receive(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None, note: str | None = None, unit_serial_numbers: Sequence[str] = ()) -> InventoryTransaction:
+        return self._inbound(TransactionType.RECEIVE, material_id, location_id, amount, lot_id, reference, note, unit_serial_numbers)
+
+    def produce(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None, note: str | None = None, unit_serial_numbers: Sequence[str] = ()) -> InventoryTransaction:
+        """Return production output to inventory, including produced serialised units."""
+        return self._inbound(TransactionType.PRODUCE, material_id, location_id, amount, lot_id, reference, note, unit_serial_numbers)
+
+    def _inbound(self, kind: TransactionType, material_id: str, location_id: str, amount: object, lot_id: str | None, reference: str | None, note: str | None, serials: Sequence[str]) -> InventoryTransaction:
+        amount = quantity(amount)
+        with self._session() as s:
+            material, lot = self._validate_stock_identity(s, material_id, location_id, lot_id)
+            self._validate_serials(material, amount, serials)
+            balance = self._balance(s, material_id, location_id, lot_id)
+            balance.on_hand += amount
+            self._receive_units(s, lot, location_id, serials)
+            return self._transaction(s, kind, material_id, amount, lot_id=lot_id, destination=location_id, reference=reference, note=note)
+
+    def reserve(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
+        amount = quantity(amount)
+        with self._session() as s:
+            self._validate_stock_identity(s, material_id, location_id, lot_id)
+            balance = self._balance(s, material_id, location_id, lot_id)
+            if amount > balance.available: raise InventoryError("insufficient available inventory")
+            balance.reserved += amount
+            return self._transaction(s, TransactionType.RESERVE, material_id, amount, lot_id=lot_id, source=location_id, reference=reference)
+
+    def release(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None) -> InventoryTransaction:
+        amount = quantity(amount)
+        with self._session() as s:
+            balance = self._balance(s, material_id, location_id, lot_id)
+            if amount > balance.reserved: raise InventoryError("cannot release more than reserved inventory")
+            balance.reserved -= amount
+            return self._transaction(s, TransactionType.RELEASE, material_id, amount, lot_id=lot_id, source=location_id, reference=reference)
+
+    def issue(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None, note: str | None = None, consume_reservation: bool = False, unit_serial_numbers: Sequence[str] = ()) -> InventoryTransaction:
+        return self._outbound(TransactionType.ISSUE, material_id, location_id, amount, lot_id, reference, note, consume_reservation, unit_serial_numbers)
+
+    def consume(self, material_id: str, location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None, note: str | None = None, consume_reservation: bool = False, unit_serial_numbers: Sequence[str] = ()) -> InventoryTransaction:
+        return self._outbound(TransactionType.CONSUME, material_id, location_id, amount, lot_id, reference, note, consume_reservation, unit_serial_numbers)
+
+    def _outbound(self, kind: TransactionType, material_id: str, location_id: str, amount: object, lot_id: str | None, reference: str | None, note: str | None, consume_reservation: bool, serials: Sequence[str]) -> InventoryTransaction:
+        amount = quantity(amount)
+        with self._session() as s:
+            material, lot = self._validate_stock_identity(s, material_id, location_id, lot_id)
+            self._validate_serials(material, amount, serials)
+            balance = self._balance(s, material_id, location_id, lot_id)
+            limit = balance.reserved if consume_reservation else balance.available
+            if amount > limit: raise InventoryError("insufficient inventory")
+            balance.on_hand -= amount
+            if consume_reservation: balance.reserved -= amount
+            self._remove_units(s, lot, location_id, serials, consumed=(kind == TransactionType.CONSUME))
+            return self._transaction(s, kind, material_id, amount, lot_id=lot_id, source=location_id, reference=reference, note=note)
+
+    def transfer(self, material_id: str, source_location_id: str, destination_location_id: str, amount: object, *, lot_id: str | None = None, reference: str | None = None, note: str | None = None, unit_serial_numbers: Sequence[str] = ()) -> InventoryTransaction:
+        amount = quantity(amount)
+        if source_location_id == destination_location_id: raise InventoryError("source and destination locations must differ")
+        with self._session() as s:
+            material, lot = self._validate_stock_identity(s, material_id, source_location_id, lot_id)
+            self._get(s, WarehouseLocation, destination_location_id)
+            self._validate_serials(material, amount, unit_serial_numbers)
+            source = self._balance(s, material_id, source_location_id, lot_id)
+            if amount > source.available: raise InventoryError("insufficient available inventory")
+            source.on_hand -= amount
+            self._balance(s, material_id, destination_location_id, lot_id).on_hand += amount
+            self._move_units(s, lot, source_location_id, destination_location_id, unit_serial_numbers)
+            return self._transaction(s, TransactionType.TRANSFER, material_id, amount, lot_id=lot_id, source=source_location_id, destination=destination_location_id, reference=reference, note=note)
+
+    def list_inventory(self) -> list[Inventory]:
+        with self.session_factory() as s: return list(s.scalars(select(Inventory).order_by(Inventory.material_id, Inventory.location_id)))
+
+    def list_transactions(self, *, material_id: str | None = None) -> list[InventoryTransaction]:
+        with self.session_factory() as s:
+            query = select(InventoryTransaction).order_by(InventoryTransaction.occurred_at.desc())
+            if material_id: query = query.where(InventoryTransaction.material_id == material_id)
+            return list(s.scalars(query))
+
+    @staticmethod
+    def _add(s: Session, entity):
+        s.add(entity); s.flush(); return entity
+    @staticmethod
+    def _get(s: Session, model, entity_id: str):
+        entity = s.get(model, entity_id)
+        if entity is None: raise InventoryError(f"{model.__name__} not found: {entity_id}")
+        return entity
+    def _balance(self, s: Session, material_id: str, location_id: str, lot_id: str | None) -> Inventory:
+        balance = s.scalar(select(Inventory).where(Inventory.material_id == material_id, Inventory.location_id == location_id, Inventory.lot_id == lot_id))
+        if balance is None:
+            balance = Inventory(material_id=material_id, location_id=location_id, lot_id=lot_id, on_hand=Decimal("0"), reserved=Decimal("0")); s.add(balance); s.flush()
+        return balance
+    def _validate_stock_identity(self, s: Session, material_id: str, location_id: str, lot_id: str | None):
+        material = self._get(s, MaterialDefinition, material_id)
+        self._get(s, WarehouseLocation, location_id)
+        lot = self._get(s, MaterialLot, lot_id) if lot_id else None
+        if material.tracking_mode != TrackingMode.NONE and lot is None: raise InventoryError("lot is required for this material")
+        if material.tracking_mode == TrackingMode.NONE and lot is not None: raise InventoryError("lot is not allowed for untracked material")
+        if lot and lot.material_id != material_id: raise InventoryError("lot does not belong to material")
+        return material, lot
+    @staticmethod
+    def _validate_serials(material: MaterialDefinition, amount: Decimal, serials: Sequence[str]) -> None:
+        if material.tracking_mode == TrackingMode.UNIT and (amount != amount.to_integral_value() or len(serials) != int(amount)):
+            raise InventoryError("unit-tracked material requires one serial number per whole unit")
+        if material.tracking_mode != TrackingMode.UNIT and serials: raise InventoryError("serial numbers are only valid for unit-tracked material")
+    def _receive_units(self, s: Session, lot: MaterialLot | None, location_id: str, serials: Sequence[str]) -> None:
+        for serial in serials:
+            serial = self._clean(serial, "serial number")
+            unit = s.scalar(select(MaterialUnit).where(MaterialUnit.serial_number == serial))
+            if unit is not None: raise InventoryError(f"serial number already exists: {serial}")
+            s.add(MaterialUnit(lot_id=lot.id, serial_number=serial, location_id=location_id))
+    def _remove_units(self, s: Session, lot: MaterialLot | None, location_id: str, serials: Sequence[str], *, consumed: bool) -> None:
+        for serial in serials:
+            unit = s.scalar(select(MaterialUnit).where(MaterialUnit.serial_number == serial))
+            if unit is None or unit.lot_id != lot.id: raise InventoryError(f"unit not available at location: {serial}")
+            if unit.consumed: raise InventoryError(f"material unit already consumed: {serial}")
+            if unit.location_id != location_id: raise InventoryError(f"unit not available at location: {serial}")
+            unit.location_id = None
+            unit.consumed = consumed
+    def _move_units(self, s: Session, lot: MaterialLot | None, source_id: str, destination_id: str, serials: Sequence[str]) -> None:
+        for serial in serials:
+            unit = s.scalar(select(MaterialUnit).where(MaterialUnit.serial_number == serial))
+            if unit is None or unit.lot_id != lot.id or unit.location_id != source_id or unit.consumed: raise InventoryError(f"unit not available at source: {serial}")
+            unit.location_id = destination_id
+    def _transaction(self, s: Session, kind: TransactionType, material_id: str, amount: Decimal, *, lot_id: str | None = None, source: str | None = None, destination: str | None = None, reference: str | None = None, note: str | None = None) -> InventoryTransaction:
+        return self._add(s, InventoryTransaction(transaction_type=kind, material_id=material_id, lot_id=lot_id, quantity=amount, source_location_id=source, destination_location_id=destination, reference=reference, note=note))
