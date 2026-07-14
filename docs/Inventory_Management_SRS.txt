@@ -1,0 +1,39 @@
+Inventory Management System (IMS) - Software Requirements Specification
+
+1.  Purpose Manage physical materials for the Fiber Manufacturing Suite.
+
+2.  Scope
+
+-   Material Category
+-   Material Definition
+-   Material Lot
+-   Material Unit
+-   Warehouse
+-   Warehouse Location
+-   Inventory
+-   Inventory Transactions
+
+3.  Main Workflows
+
+-   Receive Material
+-   Issue Material
+-   Transfer Material
+-   Reserve Material
+-   Consume Material (Production Out)
+-   Produce Material (Production In)
+
+4.  Business Rules
+
+-   Every Material Unit belongs to one Material Lot.
+-   Every inventory movement creates an Inventory Transaction.
+-   Inventory cannot become negative.
+-   Consumed Material Units cannot be consumed twice.
+-   Produced Material Units are returned to inventory.
+
+5.  Technology Python, NiceGUI, SQLAlchemy, SQLite (dev), PostgreSQL
+    (prod)
+
+6.  Future Support Generic material model supporting fiber, bundled
+    yarn, ribbon reels, cordage reels, cable cores, finished cables,
+    packaging materials, and future manufacturing materials without
+    architectural changes.

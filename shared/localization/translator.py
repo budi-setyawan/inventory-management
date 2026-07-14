@@ -1,0 +1,1 @@
+"""Pseudo: localization/translator.py"""
